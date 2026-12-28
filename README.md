@@ -178,3 +178,4 @@ OAC_TEST_NPU=1 python -m unittest discover -s tests -v
 ### Collaborators
 본 프로젝트는 ETRI OAC 구성원들과 함께 개발하고 있습니다. 온디바이스 AI 실행 환경과 NPU 가속 기술을 함께 연구하고 개선해 나가고 있습니다.
 - @JinseKwon
+- @kylin-1q84
