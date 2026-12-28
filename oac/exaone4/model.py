@@ -31,9 +31,8 @@ class _MLP(nn.Module):
         return self.down_proj(hidden)
 
 
-@contextmanager
-def offload(model, backend: XDNABackend, layers=(0,)):
-    """Replace post-norms, SwiGLU and optionally all three FFN projections."""
+def prepare_offload(model, backend: XDNABackend, layers=(0,)):
+    """Stage the weights once. Leave the original CPU model available between turns."""
     config = model.config
     if (
         config.model_type != "exaone4"
@@ -56,15 +55,28 @@ def offload(model, backend: XDNABackend, layers=(0,)):
             f"Select distinct layer indices from 0 through {len(blocks) - 1}"
         )
 
-    with ExitStack() as restore:
-        for i in indices:
-            block = blocks[i]
-            for name, wrapper in (
-                ("post_attention_layernorm", _RMSNorm),
-                ("post_feedforward_layernorm", _RMSNorm),
-                ("mlp", _MLP),
-            ):
-                original = getattr(block, name)
-                restore.callback(setattr, block, name, original)
-                setattr(block, name, wrapper(original, backend).eval())
-        yield model
+    replacements = []
+    for i in indices:
+        block = blocks[i]
+        for name, wrapper in (
+            ("post_attention_layernorm", _RMSNorm),
+            ("post_feedforward_layernorm", _RMSNorm),
+            ("mlp", _MLP),
+        ):
+            original = getattr(block, name)
+            replacements.append((block, name, wrapper(original, backend).eval()))
+
+    @contextmanager
+    def activate():
+        with ExitStack() as restore:
+            for block, name, module in replacements:
+                restore.callback(setattr, block, name, getattr(block, name))
+                setattr(block, name, module)
+            yield model
+
+    return activate
+
+
+def offload(model, backend: XDNABackend, layers=(0,)):
+    """Temporarily replace selected layers for one inference context."""
+    return prepare_offload(model, backend, layers)()

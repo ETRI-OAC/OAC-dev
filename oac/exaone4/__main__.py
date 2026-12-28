@@ -1,99 +1,13 @@
 """Build EXAONE operators or run a local Transformers checkpoint."""
 
 import argparse
-import json
+import os
 import subprocess
-from contextlib import nullcontext
 from pathlib import Path
-from time import perf_counter
 
 from ..backends.etri_omnicore.design import build
-from ..backends.etri_omnicore.verify import snapshot, verify
 
 DEFAULT_DIR = Path("build/exaone4")
-
-
-def run(args):
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    from ..backends.etri_omnicore.runtime import XDNABackend
-    from .model import offload
-
-    if args.max_new_tokens < 1:
-        raise ValueError("--max-new-tokens must be positive")
-    backend = (
-        XDNABackend(args.output, ffn=args.ffn)
-        if args.backend == "etri-omnicore"
-        else None
-    )
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=torch.bfloat16, local_files_only=True
-    ).eval()
-    tokens = tokenizer.apply_chat_template(
-        [{"role": "user", "content": args.prompt}],
-        add_generation_prompt=True,
-        return_tensors="pt",
-        enable_thinking=False,
-    )
-    layers = (
-        list(range(len(model.model.layers)))
-        if args.layers == "all"
-        else [int(i) for i in args.layers.split(",")]
-    )
-    stats = {"backend": args.backend, "prompt_tokens": tokens.size(1)}
-    with torch.inference_mode():
-        if args.compare:
-            ref = model(tokens, logits_to_keep=1, use_cache=False).logits[0, -1].float()
-        if args.verify_npu:
-            before = snapshot()
-        setup_start = perf_counter()
-        with offload(model, backend, layers) if backend else nullcontext():
-            start = perf_counter()
-            if backend:
-                stats["offload_setup_ms"] = round((start - setup_start) * 1000, 2)
-            result = model.generate(
-                tokens,
-                max_new_tokens=args.max_new_tokens,
-                do_sample=False,
-                use_cache=True,
-                return_dict_in_generate=True,
-                output_logits=args.compare,
-            )
-            stats["generate_ms"] = round((perf_counter() - start) * 1000, 2)
-        if args.verify_npu:
-            stats["xrt_smi"] = verify(before, snapshot(), sum(backend.calls.values()))
-        if args.compare:
-            actual = result.logits[0][0].float()
-            if not torch.isfinite(actual).all():
-                raise RuntimeError("Non-finite logits from the XDNA2 path")
-            stats.update(
-                cosine=torch.cosine_similarity(ref, actual, dim=0).item(),
-                relative_l2=((actual - ref).norm() / ref.norm()).item(),
-                torch_top1=ref.argmax().item(),
-                xdna_top1=actual.argmax().item(),
-            )
-    if backend:
-        if not all(backend.calls.values()):
-            raise RuntimeError(
-                f"Some NPU operators were not dispatched: {backend.calls}"
-            )
-        stats.update(
-            execution="cpu+xdna2",
-            ffn_projections="xdna2" if args.ffn else "cpu",
-            layers=layers,
-            npu_calls=backend.calls,
-            xrt_submit_wait_ms={
-                op: round(ns / 1e6, 3) for op, ns in backend.submit_wait_ns.items()
-            },
-        )
-    print(json.dumps(stats))
-    print(
-        tokenizer.decode(
-            result.sequences[0, tokens.size(1) :], skip_special_tokens=True
-        )
-    )
 
 
 def main():
@@ -109,15 +23,26 @@ def main():
             action="store_true",
             help="include gate, up and down projections on XDNA2",
         )
-    runner.add_argument("--model", type=Path, required=True)
-    runner.add_argument("--prompt", required=True)
+    runner.add_argument(
+        "--model",
+        type=Path,
+        default=os.getenv("EXAONE4_MODEL"),
+        help="local checkpoint (default: EXAONE4_MODEL)",
+    )
+    runner.add_argument("--prompt", help="answer once instead of starting a chat")
+    runner.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="print per-turn TPS and execution details to stderr",
+    )
     runner.add_argument(
         "--backend", choices=["etri-omnicore", "torch"], default="etri-omnicore"
     )
     runner.add_argument(
         "--layers", default="0", help="comma-separated layer IDs or all"
     )
-    runner.add_argument("--max-new-tokens", type=int, default=16)
+    runner.add_argument("--max-new-tokens", type=int, default=256)
     runner.add_argument(
         "--compare", action="store_true", help="compare first-step logits with PyTorch"
     )
@@ -142,7 +67,15 @@ def main():
                 "--compare, --ffn and --verify-npu require --backend etri-omnicore"
             )
         else:
+            if not args.model:
+                cli.error("provide --model or set EXAONE4_MODEL")
+            if args.max_new_tokens < 1:
+                cli.error("--max-new-tokens must be positive")
+            from .chat import run
+
             run(args)
+    except KeyboardInterrupt:
+        print()
     except (
         ImportError,
         OSError,
