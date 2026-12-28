@@ -5,7 +5,7 @@ from contextlib import ExitStack, contextmanager
 from torch import nn
 
 from ..backends.etri_omnicore.design import WIDTHS
-from ..backends.etri_omnicore.runtime import XDNABackend
+from ..backends.etri_omnicore.runtime import XDNABackend, XDNALinear
 
 
 class _RMSNorm(nn.Module):
@@ -21,9 +21,9 @@ class _RMSNorm(nn.Module):
 class _MLP(nn.Module):
     def __init__(self, original, backend):
         super().__init__()
-        self.gate_proj = original.gate_proj
-        self.up_proj = original.up_proj
-        self.down_proj = original.down_proj
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            layer = getattr(original, name)
+            setattr(self, name, XDNALinear(layer, backend) if backend.ffn else layer)
         self.backend = backend
 
     def forward(self, x):
@@ -33,7 +33,7 @@ class _MLP(nn.Module):
 
 @contextmanager
 def offload(model, backend: XDNABackend, layers=(0,)):
-    """Temporarily replace both post-norms and the MLP activation in each layer."""
+    """Replace post-norms, SwiGLU and optionally all three FFN projections."""
     config = model.config
     if (
         config.model_type != "exaone4"

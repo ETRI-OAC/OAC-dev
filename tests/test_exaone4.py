@@ -4,12 +4,51 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from oac.backends.etri_omnicore.design import build, generate_mlir
+from oac.backends.etri_omnicore.design import build, generate_mlir, projection_mlir
+from oac.backends.etri_omnicore.verify import process_counts, snapshot, verify
+
+
+class VerificationTests(unittest.TestCase):
+    def test_count_only_current_pid_across_contexts(self):
+        def report(contexts):
+            partitions = [{"hw_contexts": contexts}] if contexts else ""
+            return {"devices": [{"aie_partitions": {"partitions": partitions}}]}
+
+        def context(pid, count):
+            return {
+                "pid": str(pid),
+                "command_submissions": str(count),
+                "command_completions": str(count),
+                "errors": "0",
+            }
+
+        empty = process_counts(report([]), 44)
+        self.assertEqual(empty, {"submitted": 0, "completed": 0, "errors": 0})
+        before = process_counts(report([context(44, 2)]), 44)
+        after = process_counts(
+            report([context(44, 5), context(45, 3), context(44, 1)]), 44
+        )
+        self.assertEqual(verify(before, after, 4)["completed"], 4)
+        with self.assertRaises(RuntimeError):
+            verify(empty, empty, 0)
+        with self.assertRaises(RuntimeError):
+            verify(before, after, 5)
+        with self.assertRaises(RuntimeError):
+            verify(before, dict(after, errors=1), 4)
+
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class ExaoneDesignTests(unittest.TestCase):
+    def test_projection_layout(self):
+        for k, n in [(2048, 4096), (4096, 2048)]:
+            with self.subTest(k=k):
+                ir = projection_mlir(f"gemv_{k}")
+                self.assertEqual(ir.count(f"func.call @gemv_{k}("), 8)
+                self.assertIn(f"memref<{k * n}xbf16>", ir)
+                self.assertIn(f"memref<{n // 8}xbf16>", ir)
+
     def test_bf16_core_and_dma_widths(self):
         for op, width in [("rmsnorm", 2048), ("swiglu", 4096)]:
             with self.subTest(op=op):
@@ -55,7 +94,7 @@ class ExaoneAdapterTests(unittest.TestCase):
         originals = [vars(layer).copy() for layer in layers]
         with (
             self.assertRaisesRegex(RuntimeError, "interrupt"),
-            offload(model, object(), [1]),
+            offload(model, SimpleNamespace(ffn=False), [1]),
         ):
             self.assertEqual(vars(layers[0]), originals[0])
             for name, module in originals[1].items():
@@ -78,8 +117,27 @@ class ExaoneNPUTests(unittest.TestCase):
 
         tmp = TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        build(Path(tmp.name), xclbin=True)
-        cls.backend = XDNABackend(Path(tmp.name))
+        build(Path(tmp.name), xclbin=True, ffn=True)
+        cls.backend = XDNABackend(Path(tmp.name), ffn=True)
+
+    def test_projections(self):
+        import torch
+
+        from oac.backends.etri_omnicore.runtime import XDNALinear
+
+        with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+            torch.manual_seed(16)
+            before = snapshot()
+            for k, n in [(2048, 4096), (4096, 2048)]:
+                layer = torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+                projection = XDNALinear(layer, self.backend)
+                for rows in (3, 1):
+                    x = torch.randn(1, rows, k, dtype=torch.bfloat16)
+                    expected = layer(x).float()
+                    actual = projection(x).float()
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertLess((actual - expected).norm() / expected.norm(), 0.01)
+            verify(before, snapshot(), 8)
 
     def test_kernels(self):
         import torch
@@ -90,6 +148,7 @@ class ExaoneNPUTests(unittest.TestCase):
             return torch.randn(*shape, generator=generator, dtype=torch.bfloat16)
 
         with torch.inference_mode():
+            before = snapshot()
             x = sample(2, 3, 2048)
             x[0, 0].zero_()
             weight = sample(2048)
@@ -115,6 +174,7 @@ class ExaoneNPUTests(unittest.TestCase):
                 self.backend.swiglu(gate, up[0])
             with self.assertRaises(ValueError):
                 self.backend.rmsnorm(x.float(), weight)
+            verify(before, snapshot(), 8)
 
     @unittest.skipUnless(
         os.getenv("EXAONE4_MODEL"), "set EXAONE4_MODEL to a local checkpoint"
@@ -132,6 +192,7 @@ class ExaoneNPUTests(unittest.TestCase):
         ).eval()
         tokens = tokenizer("대한민국의 수도는", return_tensors="pt").input_ids
         before = self.backend.calls.copy()
+        hw = snapshot()
         with torch.inference_mode():
             ref = model(tokens, use_cache=False, logits_to_keep=1).logits.float()
             with offload(model, self.backend, layers=[0]):
@@ -143,3 +204,10 @@ class ExaoneNPUTests(unittest.TestCase):
         self.assertEqual(
             self.backend.calls["swiglu"] - before["swiglu"], tokens.numel()
         )
+        self.assertEqual(
+            self.backend.calls["gemv_2048"] - before["gemv_2048"], 2 * tokens.numel()
+        )
+        self.assertEqual(
+            self.backend.calls["gemv_4096"] - before["gemv_4096"], tokens.numel()
+        )
+        verify(hw, snapshot(), 6 * tokens.numel())
