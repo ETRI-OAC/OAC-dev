@@ -56,7 +56,7 @@ class Session:
     def __init__(self, args):
         self.args = args
         self.backend = (
-            XDNABackend(args.output, ffn=args.ffn)
+            XDNABackend(args.output, ffn=args.ffn, fused=args.fused)
             if args.backend == "etri-omnicore"
             else None
         )
@@ -126,7 +126,8 @@ class Session:
                 stats["xrt_smi"] = verify(before, snapshot(), sum(counts.values()))
             stats.update(
                 execution="cpu+xdna2",
-                ffn_projections="xdna2" if args.ffn else "cpu",
+                ffn_projections="xdna2" if backend.ffn else "cpu",
+                fused=backend.fused,
                 layers=self.layers,
                 npu_calls=counts,
                 offload_setup_ms=self.setup_ms,

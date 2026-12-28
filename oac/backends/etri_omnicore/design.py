@@ -1,4 +1,4 @@
-"""Compile one row per dispatch. Each core consumes two BF16 input streams."""
+"""Build standalone BF16 operators or the persistent EXAONE dataflow."""
 
 from pathlib import Path
 
@@ -10,6 +10,7 @@ from aie.iron.device import NPU2, NPU2Col1, Tile
 from ml_dtypes import bfloat16
 
 from ...compiler import compile_design
+from .fused import fused_mlir
 
 WIDTHS = {"rmsnorm": 2048, "swiglu": 4096}
 PROJECTIONS = {"gemv_2048": (2048, 4096), "gemv_4096": (4096, 2048)}
@@ -99,7 +100,17 @@ def projection_mlir(op: str) -> str:
     return str(Program(NPU2(), rt).resolve_program())
 
 
-def build(output: Path, *, xclbin: bool, ffn: bool = False) -> None:
+def build(
+    output: Path, *, xclbin: bool, ffn: bool = False, fused: bool = False
+) -> None:
+    if fused:
+        compile_design(
+            fused_mlir(),
+            output / "fused",
+            xclbin=xclbin,
+            aie2p_source=Path(__file__).with_name("fused.cc"),
+        )
+        return
     for op in WIDTHS:
         compile_design(
             generate_mlir(op),

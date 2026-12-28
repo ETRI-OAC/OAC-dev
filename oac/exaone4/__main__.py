@@ -18,10 +18,16 @@ def main():
     compiler.add_argument("-o", "--output", type=Path, default=DEFAULT_DIR)
     runner = commands.add_parser("run", help="run a local EXAONE 4.0 1.2B checkpoint")
     for command in (compiler, runner):
-        command.add_argument(
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument(
             "--ffn",
             action="store_true",
             help="include gate, up and down projections on XDNA2",
+        )
+        mode.add_argument(
+            "--fused",
+            action="store_true",
+            help="run both norms, residuals and the entire FFN in one persistent XDNA2 kernel",
         )
     runner.add_argument(
         "--model",
@@ -61,10 +67,17 @@ def main():
     args = cli.parse_args()
     try:
         if args.command == "build":
-            build(args.output, xclbin=args.emit == "xclbin", ffn=args.ffn)
-        elif args.backend == "torch" and (args.compare or args.verify_npu or args.ffn):
+            build(
+                args.output,
+                xclbin=args.emit == "xclbin",
+                ffn=args.ffn,
+                fused=args.fused,
+            )
+        elif args.backend == "torch" and (
+            args.compare or args.verify_npu or args.ffn or args.fused
+        ):
             cli.error(
-                "--compare, --ffn and --verify-npu require --backend etri-omnicore"
+                "--compare, --ffn, --fused and --verify-npu require --backend etri-omnicore"
             )
         else:
             if not args.model:

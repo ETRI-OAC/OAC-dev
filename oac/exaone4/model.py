@@ -5,7 +5,21 @@ from contextlib import ExitStack, contextmanager
 from torch import nn
 
 from ..backends.etri_omnicore.design import WIDTHS
-from ..backends.etri_omnicore.runtime import XDNABackend, XDNALinear
+from ..backends.etri_omnicore.runtime import XDNABackend, XDNALinear, pack_layer
+
+
+class _FusedLayer(nn.Module):
+    """Keep Transformers attention and KV cache, fuse the rest of the layer."""
+
+    def __init__(self, original, backend):
+        super().__init__()
+        self.self_attn = original.self_attn
+        self.backend = backend
+        self.packed = pack_layer(original)
+
+    def forward(self, hidden_states, **kwargs):
+        attention, _ = self.self_attn(hidden_states=hidden_states, **kwargs)
+        return self.backend.post_attention(attention, hidden_states, self.packed)
 
 
 class _RMSNorm(nn.Module):
@@ -58,6 +72,9 @@ def prepare_offload(model, backend: XDNABackend, layers=(0,)):
     replacements = []
     for i in indices:
         block = blocks[i]
+        if backend.fused:
+            replacements.append((blocks, str(i), _FusedLayer(block, backend).eval()))
+            continue
         for name, wrapper in (
             ("post_attention_layernorm", _RMSNorm),
             ("post_feedforward_layernorm", _RMSNorm),

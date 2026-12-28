@@ -10,20 +10,41 @@ from aie.utils.npukernel import NPUKernel
 from ml_dtypes import bfloat16
 
 from .design import PROJECTIONS, WIDTHS
+from .fused import (
+    COLUMNS,
+    DOWN_ROWS,
+    DOWN_START,
+    GATE_ROWS,
+    HIDDEN,
+    INPUT_SIZE,
+    INTERMEDIATE,
+    OUTPUT_SIZE,
+    SCRATCH_SIZE,
+    TOKENS,
+    WEIGHT_ROWS,
+    WEIGHT_SIZE,
+)
 
 
 class XDNABackend:
     """Synchronous inference with persistent input and output buffers per operator."""
 
-    def __init__(self, directory: Path, *, ffn: bool = False):
+    def __init__(self, directory: Path, *, ffn: bool = False, fused: bool = False):
         if not has_xrt or iron.get_current_device().resolve().name != "npu2":
             raise RuntimeError("ETRI-OmniCore requires PyXRT and an XDNA2 NPU")
         self.kernels = {}
         self.buffers = {}
-        self.ffn = ffn
+        self.ffn = ffn or fused
+        self.fused = fused
         self._lock = Lock()
         sizes = {op: (width, width, width) for op, width in WIDTHS.items()}
-        if ffn:
+        if fused:
+            from aie.utils import DefaultNPURuntime
+
+            self._runtime = DefaultNPURuntime
+            self._fused_handle = None
+            sizes = {"fused": (INPUT_SIZE, SCRATCH_SIZE, OUTPUT_SIZE)}
+        elif ffn:
             # Only x and y are shared. Each projection owns its weight BO.
             sizes.update(PROJECTIONS)
         self.calls = dict.fromkeys(sizes, 0)
@@ -33,7 +54,8 @@ class XDNABackend:
             insts = directory / op / "insts.bin"
             for artifact in (binary, insts):
                 if not artifact.is_file() or not artifact.stat().st_size:
-                    cmd = "python -m oac.exaone4 build" + (" --ffn" if ffn else "")
+                    flag = " --fused" if fused else " --ffn" if ffn else ""
+                    cmd = "python -m oac.exaone4 build" + flag
                     raise FileNotFoundError(
                         f"Missing {artifact}. Run {cmd} -o {directory}"
                     )
@@ -78,7 +100,14 @@ class XDNABackend:
         return out.reshape(*x.shape[:-1], n)
 
     def _dispatch(self, op, *buffers):
-        _, result = self.kernels[op](*buffers)
+        if op == "fused":
+            # Keep the context and instruction BO across layers and turns.
+            # IRON removes the kernel attribute when it evicts a context.
+            if not hasattr(self._fused_handle, "kernel"):
+                self._fused_handle = self._runtime.load(self.kernels[op])
+            result = self._runtime.run(self._fused_handle, list(buffers))
+        else:
+            _, result = self.kernels[op](*buffers)
         if not result.is_success():
             raise RuntimeError(f"XRT command failed for {op}: {result.ret}")
         self.calls[op] += 1
@@ -90,6 +119,73 @@ class XDNABackend:
 
     def swiglu(self, gate, up):
         return self._run("swiglu", gate, up)
+
+    def post_attention(self, attention, residual, weights):
+        """One submission per four independent rows, including residuals."""
+        if torch.is_grad_enabled():
+            raise RuntimeError("Use torch.inference_mode() for XDNA2 inference")
+        if (
+            attention.shape != residual.shape
+            or not attention.ndim
+            or attention.size(-1) != HIDDEN
+            or any(
+                t.dtype != torch.bfloat16 or t.device.type != "cpu"
+                for t in (attention, residual)
+            )
+        ):
+            raise ValueError("Expected matching CPU bfloat16 rows of width 2048")
+        rows = attention.reshape(-1, HIDDEN)
+        skip = residual.reshape_as(rows)
+        out = attention.new_empty(rows.shape)
+        with self._lock:
+            x, scratch, y = self.buffers["fused"]
+            for i in range(0, len(rows), TOKENS):
+                count = min(TOKENS, len(rows) - i)
+                data = x.torch_view().view(TOKENS, 2 * HIDDEN)
+                data[:count, :HIDDEN].copy_(rows[i : i + count])
+                data[:count, HIDDEN:].copy_(skip[i : i + count])
+                if count < TOKENS:
+                    data[count:].zero_()
+                self._dispatch("fused", x, weights, scratch, y)
+                out[i : i + count].copy_(y.to_torch().view(TOKENS, HIDDEN)[:count])
+        return out.view_as(attention)
+
+
+@torch.no_grad()
+def pack_layer(block):
+    """Pack one layer in the exact per-column order consumed by fused.cc."""
+    gate, up, down = block.mlp.gate_proj, block.mlp.up_proj, block.mlp.down_proj
+    norm1 = block.post_attention_layernorm.weight
+    norm2 = block.post_feedforward_layernorm.weight
+    if any(m.bias is not None for m in (gate, up, down)):
+        raise ValueError("Fused projections must be bias-free")
+    for weight, shape in (
+        (gate.weight, (INTERMEDIATE, HIDDEN)),
+        (up.weight, (INTERMEDIATE, HIDDEN)),
+        (down.weight, (HIDDEN, INTERMEDIATE)),
+        (norm1, (HIDDEN,)),
+        (norm2, (HIDDEN,)),
+    ):
+        if (
+            weight.shape != shape
+            or weight.dtype != torch.bfloat16
+            or weight.device.type != "cpu"
+        ):
+            raise ValueError(f"Expected a CPU bfloat16 weight of shape {shape}")
+
+    buffer = iron.zeros((WEIGHT_SIZE,), dtype=bfloat16, device="npu")
+    packed = buffer.torch_view().view(COLUMNS, WEIGHT_ROWS, INTERMEDIATE)
+    packed[:, 0, :HIDDEN].copy_(norm1)
+    packed[:, 0, HIDDEN:].copy_(norm2)
+    packed[:, 1:DOWN_START, :HIDDEN].copy_(
+        gate.weight.reshape(COLUMNS, GATE_ROWS, HIDDEN)
+    )
+    packed[:, 1:DOWN_START, HIDDEN:].copy_(
+        up.weight.reshape(COLUMNS, GATE_ROWS, HIDDEN)
+    )
+    packed[:, DOWN_START:].copy_(down.weight.reshape(COLUMNS, DOWN_ROWS, INTERMEDIATE))
+    buffer.to("npu")
+    return buffer
 
 
 class XDNALinear(torch.nn.Module):

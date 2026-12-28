@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from oac.backends.etri_omnicore.design import build, generate_mlir, projection_mlir
+from oac.backends.etri_omnicore.fused import fused_mlir
 from oac.backends.etri_omnicore.verify import process_counts, snapshot, verify
 
 
@@ -41,6 +42,15 @@ HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class ExaoneDesignTests(unittest.TestCase):
+    def test_fused_dataflow(self):
+        ir = fused_mlir()
+        self.assertEqual(ir.count("aie.core("), 32)
+        self.assertEqual(ir.count("aie.runtime_sequence"), 1)
+        self.assertEqual(ir.count("aie.objectfifo @w"), 8)
+        for fn in ("prepare", "gate_up", "activate_block", "project_down", "finish"):
+            self.assertEqual(ir.count(f"func.call @{fn}("), 32)
+        self.assertIn("memref<25198592xbf16>", ir)
+
     def test_projection_layout(self):
         for k, n in [(2048, 4096), (4096, 2048)]:
             with self.subTest(k=k):
@@ -94,7 +104,7 @@ class ExaoneAdapterTests(unittest.TestCase):
         originals = [vars(layer).copy() for layer in layers]
         with (
             self.assertRaisesRegex(RuntimeError, "interrupt"),
-            offload(model, SimpleNamespace(ffn=False), [1]),
+            offload(model, SimpleNamespace(ffn=False, fused=False), [1]),
         ):
             self.assertEqual(vars(layers[0]), originals[0])
             for name, module in originals[1].items():
@@ -119,6 +129,60 @@ class ExaoneNPUTests(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         build(Path(tmp.name), xclbin=True, ffn=True)
         cls.backend = XDNABackend(Path(tmp.name), ffn=True)
+        build(Path(tmp.name), xclbin=True, fused=True)
+        cls.fused = XDNABackend(Path(tmp.name), fused=True)
+
+    def test_fused_matches_separate_kernels(self):
+        from types import SimpleNamespace
+
+        import torch
+
+        from oac.backends.etri_omnicore.runtime import XDNALinear, pack_layer
+
+        def projection(k, n):
+            return torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+
+        def scale():
+            return SimpleNamespace(weight=torch.randn(2048, dtype=torch.bfloat16))
+
+        with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+            torch.manual_seed(4)
+            mlp = SimpleNamespace(
+                gate_proj=projection(2048, 4096),
+                up_proj=projection(2048, 4096),
+                down_proj=projection(4096, 2048),
+            )
+            block = SimpleNamespace(
+                post_attention_layernorm=scale(),
+                post_feedforward_layernorm=scale(),
+                mlp=mlp,
+            )
+            packed = pack_layer(block)
+            gate = XDNALinear(mlp.gate_proj, self.backend)
+            up = XDNALinear(mlp.up_proj, self.backend)
+            down = XDNALinear(mlp.down_proj, self.backend)
+            before = snapshot()
+            handle = None
+            for rows in (7, 1, 4):
+                x = torch.randn(1, rows, 2048, dtype=torch.bfloat16)
+                skip = torch.randn_like(x)
+                z = skip + self.backend.rmsnorm(
+                    x, block.post_attention_layernorm.weight
+                )
+                d = down(self.backend.swiglu(gate(z), up(z)))
+                expected = z + self.backend.rmsnorm(
+                    d, block.post_feedforward_layernorm.weight
+                )
+                actual = self.fused.post_attention(x, skip, packed)
+                self.assertTrue(torch.equal(expected, actual))
+                if handle is not None:
+                    self.assertIs(self.fused._fused_handle, handle)
+                handle = self.fused._fused_handle
+            verify(before, snapshot(), 6 * 12 + 4)
+            with self.assertRaises(ValueError):
+                self.fused.post_attention(x, skip.float(), packed)
+            with self.assertRaises(ValueError):
+                self.fused.post_attention(x, skip[:, 0], packed)
 
     def test_projections(self):
         import torch
@@ -211,3 +275,18 @@ class ExaoneNPUTests(unittest.TestCase):
             self.backend.calls["gemv_4096"] - before["gemv_4096"], tokens.numel()
         )
         verify(hw, snapshot(), 6 * tokens.numel())
+
+        from oac.exaone4.model import prepare_offload
+
+        with torch.inference_mode():
+            original = list(model.model.layers)
+            activate = prepare_offload(model, self.fused, range(len(original)))
+            hw = snapshot()
+            with activate():
+                fused = model(tokens, use_cache=False, logits_to_keep=1).logits.float()
+            self.assertEqual(list(model.model.layers), original)
+            self.assertGreater(
+                torch.cosine_similarity(ref, fused, dim=-1).item(), 0.995
+            )
+            self.assertEqual(fused.argmax().item(), ref.argmax().item())
+            verify(hw, snapshot(), len(original) * ((tokens.numel() + 3) // 4))
