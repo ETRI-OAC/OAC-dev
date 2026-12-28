@@ -188,3 +188,4 @@ OAC_TEST_NPU=1 python -m unittest discover -s tests -v
 - @gitjjh
 - @gihwan-kim
 - @inppomania
+- @choonghan-robotics
