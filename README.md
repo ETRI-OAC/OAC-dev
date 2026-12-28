@@ -173,3 +173,8 @@ OAC_TEST_NPU=1 python -m unittest discover -s tests -v
 `elements`는 `tile_elements`의 배수여야 하며 FIFO 객체 하나의 크기는 4바이트 단위여야 합니다.
 
 연산을 추가할 때는 [oac/design.py](oac/design.py)의 `inputs.cons().forward(...)` 자리에 출력용 `ObjectFifo`와 `Worker`를 연결하고, `runtime.sequence` 안에서 `runtime.start(worker)`를 호출합니다. 컴파일 옵션과 결과 파일 처리는 [oac/compiler.py](oac/compiler.py)에 분리했습니다.
+
+
+### Collaborators
+본 프로젝트는 ETRI OAC 구성원들과 함께 개발하고 있습니다. 온디바이스 AI 실행 환경과 NPU 가속 기술을 함께 연구하고 개선해 나가고 있습니다.
+- @JinseKwon
